@@ -1,0 +1,605 @@
+---
+title: "Regression Diagnostics for Fund Returns"
+author: "Alexandros, Nikolas, Johnathon"
+output: html_document
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+## Reproducing the analysis
+
+The source CSVs are bundled in the data directory. See the README for package setup and the dataset citation.
+
+```{r}
+library(tidyverse)
+library(dplyr)
+library(car)
+library(writexl)
+# Extract and load the diagnostic helpers from tools.Rmd.
+helpers_file <- tempfile(fileext = ".R")
+invisible(knitr::purl("tools.Rmd", output = helpers_file, quiet = TRUE))
+source(helpers_file, local = TRUE)
+unlink(helpers_file)
+```
+
+# 1. Load and clean the data
+
+```{r clean-data}
+columns <- c(
+  "fund_return_ytd",
+  "fund_annual_report_net_expense_ratio",
+  "total_net_assets",
+  "inception_date",
+  "asset_stocks",
+  "asset_bonds",
+  "annual_holdings_turnover",
+  "fund_price_earning_ratio",
+  "fund_sector_technology"
+)
+
+funds <- rbind(
+  transform(read.csv("data/ETFs.csv", na.strings = c("", "NA"))[columns],
+            etf_indicator = 1),
+  transform(read.csv("data/MutualFunds.csv", na.strings = c("", "NA"))[columns],
+            etf_indicator = 0)
+)
+
+funds <- funds |>
+  mutate(
+    fund_age_years = as.numeric(as.Date("2021-01-01") - as.Date(inception_date)) / 365.25
+  ) |>
+  filter(fund_age_years > 0) |>
+  mutate(
+    pe_reported = as.integer(!is.na(fund_price_earning_ratio)),
+    pe_centered_when_reported = {
+      pe <- fund_price_earning_ratio
+      median_pe <- median(pe, na.rm = TRUE)
+      ifelse(is.na(pe), median_pe, pe) - median_pe
+    }
+  ) |>
+  select(-inception_date)
+
+# Use the two P/E terms in the model and keep the raw P/E in funds for the audit.
+model_data <- select(funds, -fund_price_earning_ratio)
+model_data <- model_data[complete.cases(model_data), ]
+```
+
+## Sample and missingness audit
+
+```{r part2-eda-sample, echo=FALSE, results='asis'}
+fund_type <- function(indicator) {
+  factor(indicator, levels = c(0, 1), labels = c("Mutual fund", "ETF"))
+}
+
+sample_counts <- rbind(
+  "Eligible before complete filtering" = table(fund_type(funds$etf_indicator)),
+  "Main model sample" = table(fund_type(model_data$etf_indicator)),
+  "P/E reported in model sample" = table(fund_type(
+    model_data$etf_indicator[model_data$pe_reported == 1L]
+  ))
+)
+
+retained_pct <- round(100 * sample_counts[2, ] / sample_counts[1, ], 1)
+
+# Count missing values and count which fields cause loss.
+# Seperately for etf and mutual fund.
+missing_counts <- sapply(
+  split(funds[c(setdiff(columns, "inception_date"), "fund_age_years")],
+        fund_type(funds$etf_indicator)),
+  function(group) colSums(is.na(group))
+)
+
+knitr::kable(cbind(sample_counts, Total = rowSums(sample_counts)))
+knitr::kable(rbind("Eligible observations retained (%)" = retained_pct))
+knitr::kable(missing_counts)
+```
+
+The complete-case sample keeps about 36% of eligible ETFs and 68% of
+eligible mutual funds. This difference limits how broadly we can apply
+the fitted ETF–mutual fund comparison.
+
+# 2. Fit the basic model
+
+```{r regression}
+model <- lm(fund_return_ytd ~ total_net_assets +
+    fund_age_years + asset_stocks + asset_bonds +
+    annual_holdings_turnover +
+    fund_sector_technology + pe_reported + pe_centered_when_reported +
+    fund_annual_report_net_expense_ratio * etf_indicator,
+  data = model_data
+)
+fitted_data <- model.frame(model) # Extracting rows-variables used by lm()
+```
+
+# 3. Summary tables
+
+```{r}
+# Describe fitted model
+summary(model)
+
+# Describe cleaned dataset including potentially unused observations
+#summary(model_data)
+
+# 95% confidence interval
+#confint(model)
+
+# Test each predictor while accounting for all the others
+#drop1(model, test = "F")
+
+# ANOVA test
+#intercept_only <- lm(fund_return_ytd ~ 1, data = model_data)
+#anova(intercept_only, model)
+```
+
+```{r}
+# The first column is the response; exclude it from predictor covariance
+covariance_matrix <- cov(model_data[, -1])
+knitr::kable(signif(covariance_matrix, 4))
+```
+
+# 4. Plots and model diagnostics
+```{r, fig.width=12, fig.height=8}
+checks <- check_model(model, plots = FALSE)
+check_plots <- model_plots(model, point_cex = 0.8,
+                           diagnostics = checks$diagnostics,
+                           cutoffs = checks$cutoffs)
+check_plots$presentation_plot()
+```
+
+```{r, fig.width=12, fig.height=8}
+plots <- model_plots(model, point_cex = 0.8)
+
+#plots$qq()                                 # One plot
+#plots$show(c("qq", "residuals_vs_fitted"))  # Selected plots
+#plots$show() # All plots
+```
+
+Un-comment and run the below code to create a csv file of the diagnostic
+data. Use for interperting model results and problematic points.
+
+```{r}
+#diagnostic_data <- cbind(
+#  original_row = checks$diagnostics$row_id,
+#  fitted_data,
+#  checks$diagnostics[c("cooks", "dffits", "dfbetas",
+#    "residuals", "leverage", "flags")]
+#)
+#write.csv(diagnostic_data, "model_data_diagnostics.csv", row.names = FALSE)
+```
+
+# 5. Exploratory checks
+
+## Removing most influential fund from model
+
+```{r}
+most_influential <- which.max(checks$diagnostics$cooks)
+model_ex <- lm(formula = formula(model), data = model_data[-most_influential, ])
+summary(model_ex)
+```
+
+### Explanation
+
+The most influential point by cooks distance of 2.55 above diagnostic cutoff of 0.95.
+Removing that observation changes the interaction term (fee x fund type) coefficient
+from approximatedly 0.27 to -2.84. It also becomes significant with p-value of 0.004
+where previously 0.637.
+
+The new model's R^2 values and RSS largely remain unchanged due to large sampling.
+
+Can we justify removing this point?
+Not entirely. Even though the expense ratio is unusually high, this could be due to
+underlying portfolio composition. Comparing with other observations its seen that
+it is not typically outlandish, and it is not erroneous when cross-checking sources.
+Thus we cannot justify removing it.
+
+### What about other influential points?
+
+Checking commonly flagged observations for exceeding cutoffs, several points exceeded
+2 cutoffs and even more exceeded 1. ETFs were more commonly flagged at a 56% rate 
+compared to 16% of mutual funds. Most flagged points were funds categoriezed into:
+- Equity precious metal
+- Real estate
+- Energy
+- Leveraged Equities
+- Chinese regional funds
+
+Broadly speaking, each type of fund either outperformed or underperformed due to
+underlying market conditions. Keep in mind year 2021 was post-covid recovery.
+* Leveraged assets should always performed unexpectedly due to their nature.
+* Oil demand recovered faster than supply after economy opened up pushing higher prices.
+* Rising rates and precious metals were correlated.
+
+## Verifying assumptions
+
+### Trial transformations based on plots
+
+Using the **same observations**, we refit the model using appropriate transformations.
+
+```{r fig.width=12, fig.height=5}
+log_assets_model <- lm(
+  fund_return_ytd ~ . - total_net_assets + log(total_net_assets) +
+    fund_annual_report_net_expense_ratio:etf_indicator,
+  data = model_data, na.action = na.fail
+)
+
+sqrt_return_model <- lm(
+  sqrt(1 + fund_return_ytd) ~ . - total_net_assets + sqrt(total_net_assets) +
+    fund_annual_report_net_expense_ratio:etf_indicator,
+  data = model_data, na.action = na.fail
+)
+
+log_return_model <- lm(
+  log(1 + fund_return_ytd) ~ . - total_net_assets + log(total_net_assets) +
+    fund_annual_report_net_expense_ratio:etf_indicator,
+  data = model_data, na.action = na.fail
+)
+```
+
+```{r, fig.width=12, fig.height=8}
+# Residual and QQ plot comparison
+model_plots(model)$residual_comparison(title = "Original model")
+model_plots(log_assets_model)$residual_comparison(title = "Log assets")
+model_plots(sqrt_return_model)$residual_comparison(title = "Square-root return and assets")
+model_plots(log_return_model)$residual_comparison(title = "Log return and assets")
+
+model_plots(model)$residuals_vs_predictors("total_net_assets")
+model_plots(log_assets_model)$residuals_vs_predictors("log(total_net_assets)")
+model_plots(sqrt_return_model)$residuals_vs_predictors("sqrt(total_net_assets)")
+model_plots(log_return_model)$residuals_vs_predictors("log(total_net_assets)")
+
+```
+
+```{r}
+model_plots(model)$show()
+```
+```{r}
+model_plots(log_assets_model)$show()
+```
+
+```{r}
+model_plots(sqrt_return_model)$show()
+```
+
+```{r}
+model_plots(log_return_model)$show()
+```
+
+Recognise that the log transformation reduces the spread between predictor and
+residual. None of the transformations seem to fix potentially non-constant
+variance and skewed tails.
+
+We can proceed with `log total assets` which is reasonable since certain firms
+are likely to hold larger total assets compared to the majority. Thus by 
+logging `total net assets`, we are able to achieve more standardized holdings.
+
+### Applying Box-Cox profile
+
+```{r, fig.width=12, fig.height=8}
+# Turn returns positive by adding 1
+gross_model <- update(model, I(1 + fund_return_ytd) ~ .)
+
+# Run the boxcox on the strictly positive model
+bc <- MASS::boxcox(gross_model, lambda = seq(-2, 4, by = 0.05))
+
+# Find power at highest point and draw it
+lambda <- bc$x[which.max(bc$y)]
+abline(v = lambda, col = "red", lty = 2)
+lambda
+
+# Get 95% plausible range of cutoff values
+cutoff <- max(bc$y) - qchisq(0.95, df = 1) / 2
+lambda_ci <- range(bc$x[bc$y >= cutoff])
+c(estimate = lambda, lower = lambda_ci[1], upper = lambda_ci[2])
+```
+
+Box-Cox suggests a power near 0.65 for `1 + fund_return_ytd`, with a 95%
+range of about 0.55 to 0.70. This points away from using the original
+response scale. We still need to refit a simple transformation and
+check its residual plots before choosing a final model.
+
+```{r boxcox-check, fig.width=12, fig.height=5}
+# Change only the response so we can see whether Box-Cox helps.
+boxcox_model <- update(model,
+  I(((1 + fund_return_ytd)^lambda - 1) / lambda) ~ .,
+  data = fitted_data, na.action = na.fail)
+model_plots(boxcox_model)$residual_comparison(title = "Box-Cox return")
+```
+
+This model uses the same observations and predictors as the basic model.
+The spread still grows across fitted values, and the Q-Q plot still bends
+in the tails. The transformation does not resolve those issues by itself.
+
+### P/E terms and allocation collinearity
+
+```{r pe-and-vif, message=FALSE}
+# Test whether the two P/E terms help when the other predictors stay in.
+without_pe <- update(model,
+  . ~ . - pe_reported - pe_centered_when_reported,
+  data = fitted_data, na.action = na.fail)
+anova(without_pe, model)
+
+# Compare stock and bond VIFs across models.
+vif <- rbind(
+  original = allocation_vif(model),
+  log_assets = allocation_vif(log_assets_model),
+  without_pe = allocation_vif(without_pe)
+)
+colnames(vif) <- c("Stocks", "Bonds")
+round(vif, 2)
+```
+
+The ordinary partial F-test favours the two P/E terms, although the change
+in RSS is small. The stock and bond VIFs remain near 7.4 in each model,
+so logging assets or removing P/E does not resolve their overlap. The
+F-test assumes constant error variance, so we treat its result cautiously.
+
+Stock and bond shares describe different allocation changes relative to
+other assets. For now we include both. Though, caution since they have 
+a correlation between one another.
+
+### Residuals against key predictors
+
+Since we favour the log asset model we check it against other key predictors
+that are causing most of our violations or problems.
+
+```{r predictor-residuals, fig.width=10, fig.height=5}
+# Check the log-assets model against the focal and related predictors.
+model_plots(log_assets_model)$residuals_vs_predictors(c(
+  "fund_annual_report_net_expense_ratio", "log(total_net_assets)",
+  "asset_stocks", "asset_bonds"
+))
+```
+
+### Comparing models on the same return scale
+
+Comparing the basic model, log assets, and versions without the two P/E
+terms. The return transformations are excluded because their fit criteria 
+use a different scale.
+
+```{r model-comparison}
+candidates <- list(
+  basic = model,
+  log_assets = log_assets_model,
+  without_pe = without_pe,
+  log_assets_without_pe = update(log_assets_model,
+    . ~ . - pe_reported - pe_centered_when_reported,
+    data = fitted_data, na.action = na.fail)
+)
+
+comparison <- data.frame(
+  adjusted_r2 = sapply(candidates, function(fit) summary(fit)$adj.r.squared),
+  AIC = sapply(candidates, AIC),
+  BIC = sapply(candidates, BIC)
+)
+
+comparison
+```
+
+Logging assets very very slightly improves fit. AIC prefers keeping 
+the P/E terms, while BIC prefers removing them. Going forward we intend 
+to use the log-assets model with P/E as a working model because it keeps 
+the adjustment terms and has the lowest AIC. This is not yet a final choice.
+
+### Five-fold cross-validation
+
+We divide the fitted data into five random groups.
+Each group serves as the test set once, with the other four used for
+training. Thus every observation is tested once. We compare mean squared
+prediction error (MSE) on the original return scale.
+
+```{r cross-validation, fig.width=12, fig.height=5}
+# Keep consistent seed so distributions are equivalent
+set.seed(302)
+
+# Number of partitions
+k <- 5
+fold <- sample(rep(seq_len(k), length.out = nrow(model_data)))
+fee_terms <- c("fund_annual_report_net_expense_ratio",
+  "fund_annual_report_net_expense_ratio:etf_indicator")
+
+# Store the results after the partitions
+fold_results <- matrix(NA_real_, k, 10,
+  dimnames = list(paste("Fold", seq_len(k)),
+    c("train_MSE", "test_MSE", "train_fee", "train_fee_SE",
+      "test_fee", "test_fee_SE", "train_interaction",
+      "train_interaction_SE", "test_interaction", "test_interaction_SE"
+    )
+  )
+)
+
+# Store the values to check after partitioning
+fold_checks <- matrix(NA_real_, k, 6,
+  dimnames = list(paste("Fold", seq_len(k)),
+    c("train_stock_VIF", "train_bond_VIF", "test_stock_VIF",
+      "test_bond_VIF", "train_flagged_pct", "test_flagged_pct"
+    )
+  )
+)
+
+for (i in seq_len(k)) {
+  train <- model_data[fold != i, ]
+  test <- model_data[fold == i, ]
+  train_fit <- lm(formula(log_assets_model), data = train)
+  test_fit <- lm(formula(log_assets_model), data = test)
+
+  # Store results for each train and test model
+  fold_results[i, ] <- c(
+    mean(resid(train_fit)^2),
+    mean((test$fund_return_ytd - predict(train_fit, newdata = test))^2),
+    coef(train_fit)[fee_terms[1]],
+    coef(summary(train_fit))[fee_terms[1], "Std. Error"],
+    coef(test_fit)[fee_terms[1]],
+    coef(summary(test_fit))[fee_terms[1], "Std. Error"],
+    coef(train_fit)[fee_terms[2]],
+    coef(summary(train_fit))[fee_terms[2], "Std. Error"],
+    coef(test_fit)[fee_terms[2]],
+    coef(summary(test_fit))[fee_terms[2], "Std. Error"]
+  )
+
+  # Diagnostic residuals given the train and test models
+  train_flags <- influence_table(train_fit, model_cutoffs(train_fit))
+  test_flags <- influence_table(test_fit, model_cutoffs(test_fit))
+
+  # Percent above at least one influence or leverage cutoff
+  fold_checks[i, ] <- c(
+    allocation_vif(train_fit), allocation_vif(test_fit),
+    100 * mean(train_flags$flags > 0 | train_flags$high_leverage),
+    100 * mean(test_flags$flags > 0 | test_flags$high_leverage)
+  )
+
+  model_plots(train_fit)$residual_comparison(paste("Training fold", i))
+  model_plots(test_fit)$residual_comparison(paste("Test fold", i))
+}
+
+round(mean(fold_results[, "test_MSE"]), 6)
+round(fold_results[, 1:2], 6)
+round(fold_results[, 3:10], 3)
+round(fold_checks, 2)
+```
+
+The test MSEs, allocation VIFs, and percentages of flagged observations
+are fairly similar across folds. The fee-by-fund-type estimate changes
+sign and size between training and test groups, sometimes by more than
+its ordinary standard errors suggest. The residual spread is uneven, so
+we interpret standard errors cautiously. Since we explored the full
+dataset before cross-validation, this is an internal check rather than
+external validation.
+
+### Influence in the working model
+
+Re-checking cooks distance on the new log model
+
+```{r working-influence}
+log_cooks <- cooks.distance(log_assets_model)
+log_influential <- which.max(log_cooks)
+
+# The observations that are still influential
+c(observation = unname(log_influential),
+  cooks = unname(log_cooks[log_influential]),
+  cutoff = model_cutoffs(log_assets_model)[["cooks"]]
+)
+
+# Log asset model excluding the points outside cutoff
+log_assets_ex <- update(log_assets_model,
+  data = fitted_data[-log_influential, ], na.action = na.fail)
+
+fee_sensitivity <- rbind(
+  full = coef(log_assets_model)[fee_terms],
+  without_largest = coef(log_assets_ex)[fee_terms]
+)
+
+colnames(fee_sensitivity) <- c("Fee", "Fee x ETF")
+round(fee_sensitivity, 3)
+```
+
+The same problematic observation has the largest Cook's distance in 
+the current working model. Omitting it changes the fee-by-fund-type 
+estimate from about 0.30 to -2.92, similar to before.
+
+# 6. Preferred model and conclusion
+
+We use the log-assets model with P/E terms as the preferred descriptive
+model among the four we compared. It has the lowest AIC and the
+highest adjusted R-squared by a small amount. BIC favours leaving out
+P/E, so the selection is not decisive. We keep the return on its original
+scale to make the fee relationship easier to interpret.
+
+```{r final-results}
+final_model <- log_assets_model
+
+fee_results <- cbind(
+  coef(summary(final_model))[fee_terms,
+    c("Estimate", "Std. Error")],
+  confint(final_model)[fee_terms, ]
+)
+
+rownames(fee_results) <- c("Fee", "Fee x ETF")
+round(fee_results, 3)
+c(n = nobs(final_model), adjusted_r2 = summary(final_model)$adj.r.squared)
+```
+
+Expense ratio is recorded as a proportion. For mutual funds, a one
+percentage point higher expense ratio is associated with about 0.62
+percentage points lower return, after adjusting for the other variables.
+The estimated ETF fee slope is about 0.32 percentage points lower return
+for the same fee increase. However, the difference between the two fee
+slopes is not statistically clear: its 95% interval runs from about -0.82
+to 1.42 percentage points per one-percentage-point fee increase. We
+therefore cannot conclude that the fee-return relationship differs between 
+ETFs and mutual funds.
+
+The residual plots still show changing spread and departures in the
+tails. This weakens the usual confidence intervals and tests above. The
+ETF sample also loses more observations during complete-case filtering,
+and the influential observation changes the interaction estimate. The
+five-fold check gives similar prediction error but does not establish
+a stable fee difference. These are associations, not causal effects. We
+regard this as the preferred model among those tried, with these
+limitations.
+
+```{r plots, fig.width=12, fig.height=8}
+multi_plots <- compare_model_plots(list(Original = model, Log = log_return_model))
+
+multi_plots$qq()
+multi_plots$residuals_vs_fitted()
+multi_plots$residuals_vs_predictors("fund_age_years")
+multi_plots$show()
+```
+
+```{r, fig.width=12, fig.height=8}
+# poster_plots(
+#   models = list(Original = model, `Log return` = final_model),
+#   etfs = read.csv("data/ETFs.csv"),
+#   mutualfunds = read.csv("data/MutualFunds.csv")
+# )
+
+# Original model
+model_plots(original)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+
+# Sqrt return and sqrt assets model
+model_plots(sqrt_return_model)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+
+# Model logged return and logged assets model
+model_plots(log_return_model)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+
+
+# Model without pe
+model_plots(without_pe)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+
+model_plots(without_pe)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+
+# Model with box-cox transformation
+model_plots(boxcox_model)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+
+# Final model
+model_plots(final)$show(
+  format = "present",
+  etfs = read.csv("data/ETFs.csv"),
+  mutualfunds = read.csv("data/MutualFunds.csv")
+)
+```

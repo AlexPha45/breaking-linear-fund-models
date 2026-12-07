@@ -1,0 +1,758 @@
+---
+title: "Regression diagnostic helper functions"
+output: html_document
+---
+
+```{r helpers, include=FALSE}
+# Fill in missing asset allocations when the reported shares determine them
+impute_allocation <- function(data, proportion_cols) {
+
+  missing_count <- rowSums(is.na(data[proportion_cols]))
+  reported_sum <- rowSums(data[proportion_cols], na.rm = TRUE)
+
+  # Allow a small rounding difference when the reported shares add up to 100%
+  sum_is_one <- abs(reported_sum - 1) <= 1e-3
+
+  # If the reported shares cover the whole fund, the missing shares are zero
+  complete_missing_rows <- missing_count > 0 & sum_is_one
+
+  for (col in proportion_cols) {
+    target_rows <- complete_missing_rows & is.na(data[[col]])
+    data[target_rows, col] <- 0
+  }
+
+  # With one missing share, give it whatever is left over
+  single_missing_rows <- missing_count == 1
+
+  for (col in proportion_cols) {
+    other_cols <- setdiff(proportion_cols, col)
+
+    target_rows <- single_missing_rows &
+      is.na(data[[col]]) &
+      !sum_is_one
+
+    if (any(target_rows)) {
+      data[target_rows, col] <- 1 - rowSums(
+        data[target_rows, other_cols, drop = FALSE],
+        na.rm = TRUE
+      )
+    }
+  }
+
+  data
+}
+
+# Calculate the diagnostic cutoffs
+model_cutoffs <- function(model, cooks_cutoff = NULL) {
+  n <- nobs(model)
+  p <- model$rank # Counts the intercept when the model includes one
+
+  c(
+    cooks = if (is.null(cooks_cutoff)) qf(0.5, p, n - p) else unname(cooks_cutoff),  
+    dffits = 2 * sqrt(p / n),
+    dfbetas = 2 / sqrt(n),
+    leverage = 2 * p / n
+  )
+}
+
+# Stock and bond VIFs from the full predictor set
+allocation_vif <- function(model) {
+  car::vif(model, type = "predictor")[
+    c("asset_stocks", "asset_bonds"), "GVIF"]
+}
+
+# Build one row per fitted observation with its influence measures and flags
+influence_table <- function(model, cutoffs, db = dfbetas(model)) {
+  diagnostics <- data.frame(
+    observation = seq_len(nobs(model)),
+    row_id = rownames(model.frame(model)),
+    cooks = cooks.distance(model),
+    dffits = dffits(model),
+    dfbetas = apply(abs(db), 1, max),
+    residuals = rstandard(model),
+    leverage = hatvalues(model),
+    row.names = NULL
+  )
+
+  diagnostics$cooks_flag <- diagnostics$cooks > cutoffs["cooks"]
+  diagnostics$dffits_flag <- abs(diagnostics$dffits) > cutoffs["dffits"]
+  diagnostics$dfbetas_flag <- diagnostics$dfbetas > cutoffs["dfbetas"]
+
+  # Count the three influence flags and track high leverage separately
+  diagnostics$flags <- rowSums(diagnostics[, c(
+    "cooks_flag", "dffits_flag", "dfbetas_flag"
+  )])
+
+  diagnostics$high_leverage <- diagnostics$leverage > cutoffs["leverage"]
+
+  diagnostics
+}
+
+# Print the diagnostic report and return its tables
+check_model <- function(model, plots = TRUE,
+                        pairs_plot = TRUE,
+                        cooks_cutoff = NULL,
+                        max_rows = 20,
+                        point_cex = 0.8) {
+  # Keep the output aligned with the rows used to fit the model
+  model$na.action <- NULL
+  cutoffs <- model_cutoffs(model, cooks_cutoff)
+  db <- dfbetas(model)
+  diagnostics <- influence_table(model, cutoffs, db)
+
+  # Keep both the observation and coefficient for each DFBETAS flag
+  db_indices <- which(abs(db) > cutoffs[["dfbetas"]], arr.ind = TRUE)
+  flagged <- diagnostics[
+    which(diagnostics$flags > 0 | diagnostics$high_leverage), , drop = FALSE
+  ]
+
+  checks <- list(
+    summary = summary(model),
+    confint = confint(model),
+    partial_tests = drop1(model, test = "F"),
+    vif = if (length(attr(terms(model), "term.labels")) > 1L &&
+                !anyNA(coef(model)) &&
+                requireNamespace("car", quietly = TRUE)) {
+      car::vif(model)
+    },
+    cutoffs = cutoffs,
+    diagnostics = diagnostics,
+    flagged = flagged[order(-flagged$flags, -flagged$cooks), , drop = FALSE],
+    dfbetas = db,
+    dfbetas_flagged = data.frame(
+      observation = db_indices[, "row"],
+      row_id = diagnostics$row_id[db_indices[, "row"]],
+      coefficient = colnames(db)[db_indices[, "col"]],
+      dfbeta = db[db_indices],
+      row.names = NULL
+    )
+  )
+
+  cat("\nModel summary\n")
+  print(checks$summary)
+  cat("\n95% confidence intervals\n")
+  print(checks$confint)
+  cat("\nPartial F-tests\n")
+  print(checks$partial_tests)
+  if (!is.null(checks$vif)) {
+    cat("\nVIF / GVIF\n")
+    print(checks$vif)
+  }
+  cat("\nScreening cutoffs\n")
+  print(checks$cutoffs)
+  cat("\nObservations by influence flag count\n")
+  print(table(factor(diagnostics$flags, levels = 0:3)))
+  cat("\nHigh-leverage observations:", sum(diagnostics$high_leverage), "\n")
+  cat("\nFlagged observations (showing", min(max_rows, nrow(flagged)),
+      "of", nrow(flagged), ")\n")
+  print(head(checks$flagged, max_rows), row.names = FALSE)
+
+  if (plots) {
+    plotter <- model_plots(model, point_cex = point_cex,
+                           diagnostics = diagnostics, cutoffs = cutoffs)
+    if (pairs_plot) {
+      plotter$show()
+    } else {
+      plotter$show(setdiff(names(plotter), c("pairs", "show")))
+    }
+  }
+
+  invisible(checks)
+}
+
+# Build diagnostic plots for a fitted model.
+# Call plots$qq() for one plot or plots$show() for all plots.
+# plots$presentation_plot() makes a separate four-panel figure.
+# plots$residual_comparison() pairs a standardized residual plot with a Q-Q plot.
+# The new poster plots are optional: fee_effect() and residual_spread().
+model_plots <- function(model, point_cex = 0.8,
+                        diagnostics = influence_table(model, cutoffs),
+                        cutoffs = model_cutoffs(model)) {
+  model$na.action <- NULL
+  data <- model.frame(model)
+  e <- resid(model)
+  x <- model.matrix(model)
+  x <- x[, colnames(x) != "(Intercept)", drop = FALSE]
+  navy <- "#1E3765"
+  blue <- "#2B7BB9"
+  gold <- "#9E8254"
+
+  # Use the same plot settings for direct calls and plots$show().
+  draw <- function(plot) {
+    old <- par(mfrow = c(1, 1), fg = "black", col = gold,
+               col.axis = "black", col.lab = "black", col.main = "black")
+    on.exit(par(old))
+    plot()
+  }
+
+  # The horizontal axis is the fitted observation number, as in the tables.
+  influence_plot <- function(y, cutoff, title, signed = FALSE) {
+    plot(seq_along(y), y, xlab = "Observation in fitted model",
+         ylab = title, main = title, pch = 1, cex = point_cex,
+         ylim = range(c(y, cutoff, if (signed) -cutoff, 0), finite = TRUE))
+    abline(h = if (signed) c(-cutoff, cutoff) else cutoff,
+           col = navy, lty = 2)
+  }
+
+  histogram <- function() draw(function() {
+    hist(model.response(data), xlab = names(data)[1],
+         col = gold, border = "black",
+         main = "Response distribution")
+  })
+
+  response_boxplot <- function() draw(function() {
+    if ("etf_indicator" %in% names(data)) {
+      boxplot(model.response(data) ~ factor(data$etf_indicator,
+              levels = c(0, 1), labels = c("Mutual fund", "ETF")),
+              xlab = "Fund type", ylab = names(data)[1],
+              main = "Response by fund type", col = c(gold, blue),
+              border = "black")
+    } else {
+      boxplot(model.response(data), ylab = names(data)[1],
+              main = "Response boxplot", col = gold, border = "black")
+    }
+  })
+
+  residuals_vs_fitted <- function() draw(function() {
+    plot(fitted(model), e, xlab = "Fitted values", ylab = "Residuals",
+         main = "Residuals vs fitted", pch = 1, cex = point_cex,
+         col = gold)
+    abline(h = 0, col = "black")
+  })
+
+  qq <- function() draw(function() {
+    qqnorm(e, main = "Normal Q-Q plot of residuals", pch = 1,
+           cex = point_cex, col = gold)
+    qqline(e, col = navy)
+  })
+
+  # Show the main interaction result, not only the model diagnostics.
+  fee_effect <- function() draw(function() {
+    fee <- "fund_annual_report_net_expense_ratio"
+    term <- paste0(fee, ":etf_indicator")
+    if (!all(c(fee, term) %in% names(coef(model)))) {
+      stop("This plot needs the expense ratio by ETF interaction.")
+    }
+
+    b <- coef(model)
+    v <- vcov(model)
+    estimate <- c(b[fee], b[fee] + b[term], b[term])
+    se <- c(sqrt(v[fee, fee]),
+            sqrt(v[fee, fee] + v[term, term] + 2 * v[fee, term]),
+            sqrt(v[term, term]))
+    margin <- qt(0.975, df.residual(model)) * se
+    y <- 3:1
+
+    old <- par(mar = c(6, 10, 3, 1))
+    on.exit(par(old))
+    plot(estimate, y, type = "n", yaxt = "n", ylab = "",
+         xlim = range(c(0, estimate - margin, estimate + margin)),
+         ylim = c(0.5, 3.5),
+         xlab = "Return change (percentage points) for 1 point higher fee",
+         main = "Adjusted fee slopes and their difference")
+    abline(v = 0, col = "black")
+    segments(estimate - margin, y, estimate + margin, y,
+             col = c(gold, blue, navy), lwd = 3)
+    points(estimate, y, pch = 19, cex = 1.4,
+           col = c(gold, blue, navy))
+    axis(2, at = y, labels = c("Mutual funds", "ETFs",
+                              "ETF minus mutual"), las = 1, tick = FALSE)
+    mtext("Lines are conventional 95% intervals; check residual assumptions.",
+          side = 1, line = 4, cex = 0.8)
+  })
+
+  # Compare residual spread across ten equal-size fitted-return groups.
+  residual_spread <- function() draw(function() {
+    bin <- cut(rank(fitted(model), ties.method = "first"),
+               breaks = 10, labels = FALSE)
+    labels <- round(100 * tapply(fitted(model), bin, median), 1)
+    boxplot(100 * e ~ bin, names = labels, outline = FALSE,
+            col = adjustcolor(gold, alpha.f = 0.35), border = "black",
+            xlab = "Median fitted return in each group (percentage points)",
+            ylab = "Residual (percentage points)",
+            main = "Residual spread across fitted returns")
+    abline(h = 0, col = "black")
+    mtext("Equal-size groups; outlier points hidden for readability",
+          side = 3, line = 0.2, cex = 0.8)
+  })
+
+  # Use the same two panels when comparing models on different response scales.
+  residual_comparison <- function(title = "Residuals vs fitted") {
+    standardized <- rstandard(model)
+    fitted_values <- fitted(model)
+    old <- par(c("mfrow", "mex", "cex", "fg", "col", "col.axis",
+                 "col.lab", "col.main"))
+    on.exit(par(old))
+    par(mfrow = c(1, 2), fg = "black", col = gold,
+        col.axis = "black", col.lab = "black", col.main = "black")
+
+    plot(fitted_values, standardized, pch = ".", main = title,
+         xlab = "Fitted response", ylab = "Standardized residual")
+    abline(h = 0, col = "black")
+    lines(lowess(fitted_values, standardized), col = navy)
+    qqnorm(standardized, pch = ".")
+    qqline(standardized, col = navy)
+  }
+
+  residual_boxplot <- function() draw(function() {
+    if ("etf_indicator" %in% names(data)) {
+      boxplot(e ~ factor(data$etf_indicator, levels = c(0, 1),
+              labels = c("Mutual fund", "ETF")),
+              xlab = "Fund type", ylab = "Residuals",
+              main = "Residuals by fund type", col = c(gold, blue),
+              border = "black")
+    } else {
+      boxplot(e, ylab = "Residuals", main = "Residual boxplot",
+              col = gold, border = "black")
+    }
+    abline(h = 0, col = "black")
+  })
+
+  leverage <- function() draw(function() {
+    influence_plot(diagnostics$leverage, cutoffs[["leverage"]], "Leverage")
+  })
+
+  standardized_residuals <- function() draw(function() {
+    influence_plot(diagnostics$residuals, 2, "Standardized residuals", TRUE)
+  })
+
+  cooks <- function() draw(function() {
+    influence_plot(diagnostics$cooks, cutoffs[["cooks"]],
+                   "Cook's distance")
+  })
+
+  dffits <- function() draw(function() {
+    influence_plot(diagnostics$dffits, cutoffs[["dffits"]],
+                   "DFFITS", TRUE)
+  })
+
+  # Each coefficient has its own DFBETAS, so plot each column separately.
+  dfbetas <- function() {
+    db <- stats::dfbetas(model)
+    for (i in seq_len(ncol(db))) {
+      draw(function() {
+        influence_plot(db[, i], cutoffs[["dfbetas"]],
+                       paste("DFBETAS:", colnames(db)[i]), TRUE)
+      })
+    }
+  }
+
+  residuals_vs_leverage <- function() draw(function() {
+    plot(diagnostics$leverage, diagnostics$residuals,
+         xlab = "Leverage", ylab = "Standardized residuals",
+         main = "Residuals vs leverage", pch = 1, cex = point_cex)
+    abline(h = c(-2, 0, 2), col = c(navy, "black", navy),
+           lty = c(2, 1, 2))
+    abline(v = cutoffs[["leverage"]], col = navy, lty = 2)
+  })
+
+  residuals_vs_predictors <- function(predictor = colnames(x)) {
+    for (name in predictor) {
+      draw(function() {
+        plot(x[, name], e, xlab = name, ylab = "Residuals",
+             main = "Residuals vs predictor", pch = 1, cex = point_cex)
+        abline(h = 0, col = "black")
+      })
+    }
+  }
+
+  pairs_plot <- function() {
+    if (ncol(x) == 0L) return(invisible(NULL))
+    draw(function() {
+      pairs(cbind(x, Residuals = e), pch = 1, cex = 0.3 * point_cex,
+            col = gold, main = "Predictors and residuals")
+    })
+  }
+
+  # A single figure for slides or a report; this does not change plots$show().
+  presentation_plot <- function(top = 10, title = "Model diagnostics") {
+    old <- par(mfrow = c(2, 2), mar = c(4, 4, 3, 1),
+               oma = c(0, 0, 2, 0), fg = "black",
+               col.axis = "black", col.lab = "black", col.main = "black")
+    on.exit(par(old))
+
+    rank_plot <- function(y, cutoff, label) {
+      i <- head(order(y, decreasing = TRUE), top)
+      barplot(y[i], names.arg = i,
+              col = ifelse(y[i] > cutoff, navy, gold),
+              border = NA, ylim = c(0, 1.1 * max(y[i], cutoff)),
+              xlab = "Observation in fitted model", ylab = label,
+              main = label)
+      abline(h = cutoff, col = navy, lty = 2, lwd = 2)
+      mtext(paste("Diagnostic cutoff:", signif(cutoff, 3)),
+            side = 3, line = 0.2, adj = 1, cex = 0.75, col = "black")
+    }
+
+    plot(fitted(model), e, xlab = "Fitted values", ylab = "Residuals",
+         main = "Residuals vs fitted", pch = 16, cex = point_cex,
+         col = adjustcolor(gold, alpha.f = 0.35))
+    abline(h = 0, col = "black", lwd = 2)
+
+    qqnorm(e, main = "Normal Q-Q plot", pch = 16, cex = point_cex,
+           col = adjustcolor(gold, alpha.f = 0.35))
+    qqline(e, col = navy, lwd = 2)
+
+    rank_plot(diagnostics$leverage, cutoffs[["leverage"]], "Leverage")
+    rank_plot(diagnostics$cooks, cutoffs[["cooks"]], "Cook's distance")
+    mtext(title, outer = TRUE, cex = 1.2, font = 2, col = "black")
+    invisible(NULL)
+  }
+
+  methods <- list(
+    histogram = histogram,
+    response_boxplot = response_boxplot,
+    residuals_vs_fitted = residuals_vs_fitted,
+    qq = qq,
+    residual_boxplot = residual_boxplot,
+    leverage = leverage,
+    standardized_residuals = standardized_residuals,
+    cooks = cooks,
+    dffits = dffits,
+    dfbetas = dfbetas,
+    residuals_vs_leverage = residuals_vs_leverage,
+    residuals_vs_predictors = residuals_vs_predictors,
+    pairs = pairs_plot
+  )
+
+  show <- function(which = names(methods)) {
+    for (name in match.arg(which, names(methods), several.ok = TRUE)) {
+      methods[[name]]()
+    }
+    invisible(NULL)
+  }
+
+  c(methods, list(show = show, presentation_plot = presentation_plot,
+                  residual_comparison = residual_comparison,
+                  fee_effect = fee_effect, residual_spread = residual_spread))
+}
+
+compare_model_plots <- function(models, predictors = NULL,
+                                standardize_fitted = FALSE) {
+  # Use the poster colours; shapes also distinguish the models.
+  colors <- rep(c("#1E3765", "#9E8254", "#2B7BB9"),
+                length.out = length(models))
+  shapes <- rep(c(16, 17, 15, 18), length.out = length(models))
+  labels <- names(models)
+  if (is.null(labels)) labels <- paste("Model", seq_along(models))
+
+  # Keep residuals and predictors aligned when models exclude missing rows.
+  models <- lapply(models, function(m) {
+    m$na.action <- NULL
+    m
+  })
+  residuals <- lapply(models, rstandard)
+  fitted_values <- lapply(models, fitted)
+  x <- lapply(models, model.matrix)
+
+  # Optionally put fitted values on a common scale for transformed responses.
+  if (standardize_fitted) {
+    fitted_values <- lapply(fitted_values, function(v) as.numeric(scale(v)))
+  }
+
+  # If no predictors are specified, use columns shared by all models.
+  common_predictors <- setdiff(Reduce(intersect, lapply(x, colnames)),
+                               "(Intercept)")
+  if (is.null(predictors)) predictors <- common_predictors
+  if (!all(predictors %in% common_predictors)) {
+    stop("Predictor columns must be present in every model.")
+  }
+
+  # Overlay points and trend lines using shared axes and consistent colours.
+  overlay <- function(x_values, y_values, title, x_label,
+                      qq = FALSE, density = FALSE) {
+    old <- par(fg = "black", col.axis = "black", col.lab = "black",
+               col.main = "black")
+    on.exit(par(old))
+    plot(NA, xlim = range(unlist(x_values), finite = TRUE),
+         ylim = range(c(0, unlist(y_values)), finite = TRUE),
+         xlab = x_label, ylab = "Standardized residuals", main = title)
+    if (!qq) abline(h = 0, col = "black", lty = 2)
+
+    for (i in seq_along(models)) {
+      point_color <- adjustcolor(colors[i], alpha.f = 0.3)
+      if (density) {
+        # Count points in a 30 by 30 grid for this model.
+        x_bin <- cut(x_values[[i]], breaks = 30, labels = FALSE)
+        y_bin <- cut(y_values[[i]], breaks = 30, labels = FALSE)
+        cell <- (x_bin - 1) * 30 + y_bin
+        counts <- tabulate(cell, nbins = 900)
+        # Sparse points stay visible; overlaps still darken dense areas.
+        opacity <- pmax(0.08, 0.7 / sqrt(counts[cell]))
+        rgb_color <- col2rgb(colors[i]) / 255
+        point_color <- rgb(rgb_color[1], rgb_color[2], rgb_color[3],
+                           alpha = opacity)
+      }
+      points(x_values[[i]], y_values[[i]], pch = shapes[i], cex = 0.5,
+             col = point_color)
+      if (qq) {
+        qqline(residuals[[i]], col = colors[i], lty = i, lwd = 2)
+      } else if (length(unique(x_values[[i]])) > 4) {
+        lines(lowess(x_values[[i]], y_values[[i]]),
+              col = colors[i], lty = i, lwd = 2)
+      }
+    }
+    legend("topright", legend = labels, col = colors,
+           pch = shapes, lty = seq_along(models), bty = "n", cex = 0.75)
+  }
+
+  # Return plotting methods, just like model_plots().
+  residuals_vs_fitted <- function(density = FALSE) {
+    overlay(fitted_values, residuals, "Residuals vs fitted",
+            if (standardize_fitted) "Standardized fitted values" else "Fitted values",
+            density = density)
+  }
+
+  qq <- function(density = FALSE) {
+    quantiles <- lapply(residuals, function(e) qqnorm(e, plot.it = FALSE))
+    overlay(lapply(quantiles, function(q) q$x),
+            lapply(quantiles, function(q) q$y),
+            "Normal Q-Q plot", "Theoretical normal quantiles",
+            qq = TRUE, density = density)
+  }
+
+  residuals_vs_predictors <- function(predictor = predictors, density = FALSE) {
+    if (!all(predictor %in% common_predictors)) {
+      stop("Predictor columns must be present in every model.")
+    }
+    for (name in predictor) {
+      overlay(lapply(x, function(values) values[, name]), residuals,
+              paste("Residuals vs", name), name, density = density)
+    }
+  }
+
+  show <- function(density = FALSE) {
+    old <- par(mfrow = c(if (length(predictors) == 0) 1 else 2, 2),
+               mar = c(5, 4, 3, 1))
+    on.exit(par(old))
+    residuals_vs_fitted(density = density)
+    qq(density = density)
+    residuals_vs_predictors(density = density)
+    invisible(NULL)
+  }
+
+  show_density <- function() show(density = TRUE)
+
+  list(residuals_vs_fitted = residuals_vs_fitted,
+       qq = qq,
+       residuals_vs_predictors = residuals_vs_predictors,
+       show = show,
+       show_density = show_density)
+}
+```
+
+## Poster plots
+
+```{r poster-plots, include=FALSE}
+# Create consistent poster versions of the main model diagnostics.
+poster_plots <- function(model = NULL, etfs = NULL, mutualfunds = NULL,
+                         output_dir = NULL, seed = 302, models = NULL) {
+  # With several models, overlay their residual and Q-Q plots.
+  if (!is.null(models)) {
+    if (!is.list(models) || length(models) < 2 ||
+        !all(vapply(models, inherits, logical(1), "lm"))) {
+      stop("Pass at least two fitted lm models in models.")
+    }
+    if (is.null(names(models)) || any(names(models) == "")) {
+      names(models) <- paste("Model", seq_along(models))
+    }
+    rows <- lapply(models, function(m) rownames(model.frame(m)))
+    if (!all(vapply(rows, identical, logical(1), rows[[1]]))) {
+      stop("Overlay models must use the same observations in the same order.")
+    }
+    responses <- lapply(models, function(m) model.response(model.frame(m)))
+    if (!all(vapply(responses, function(y) isTRUE(all.equal(y, responses[[1]])),
+                    logical(1)))) {
+      stop("Overlay models must use the same response scale.")
+    }
+    model <- models[[length(models)]]
+  }
+  if (!inherits(model, "lm")) {
+    stop("Pass one fitted lm model to poster_plots().")
+  }
+  if (!requireNamespace("ggplot2", quietly = TRUE)) {
+    stop("Install ggplot2 to create poster plots.")
+  }
+
+  navy <- "#1E3765"
+  gold <- "#9E8254"
+  blue <- "#2B7BB9"
+  theme_poster <- ggplot2::theme_minimal(base_size = 18) +
+    ggplot2::theme(
+      text = ggplot2::element_text(colour = "black"),
+      plot.title = ggplot2::element_text(size = 24, face = "bold",
+        colour = "black", hjust = 0.5),
+      plot.title.position = "panel",
+      axis.title = ggplot2::element_text(size = 16, colour = "black"),
+      axis.text = ggplot2::element_text(size = 16, colour = "black"),
+      legend.text = ggplot2::element_text(size = 16, colour = "black"),
+      legend.title = ggplot2::element_blank(),
+      legend.position = "top", panel.grid = ggplot2::element_blank(),
+      axis.line = ggplot2::element_line(colour = "black", linewidth = 0.5),
+      plot.margin = ggplot2::margin(18, 25, 18, 20))
+
+  save_poster_plot <- function(plot, name) {
+    if (!is.null(output_dir)) {
+      dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+      ggplot2::ggsave(file.path(output_dir, paste0(name, ".png")), plot,
+        width = 11, height = 6.5, dpi = 300, bg = "white",
+        device = ragg::agg_png)
+      ggplot2::ggsave(file.path(output_dir, paste0(name, ".pdf")), plot,
+        width = 11, height = 6.5, bg = "white")
+    }
+    plot
+  }
+
+  # Sample the same observations in each model for a legible overlay.
+  if (is.null(models)) models <- list(Model = model)
+  residuals <- lapply(models, rstandard)
+  set.seed(seed)
+  shown <- sort(unique(c(sample(seq_len(nobs(model)),
+    min(1000, nobs(model))),
+    which(Reduce(`|`, lapply(residuals, function(e) abs(e) > 3.5))))))
+  residual_data <- do.call(rbind, lapply(seq_along(models), function(i) {
+    data.frame(fitted = fitted(models[[i]])[shown],
+      residual = residuals[[i]][shown], model = names(models)[i])
+  }))
+  residual_plot <- ggplot2::ggplot(residual_data,
+    ggplot2::aes(fitted, residual)) +
+    ggplot2::geom_hline(yintercept = 0, colour = "black",
+      linetype = "dashed", linewidth = 0.65) +
+    ggplot2::labs(title = "Residuals vs fitted values",
+      x = "Fitted model response", y = "Standardized residual") +
+    theme_poster + ggplot2::theme(legend.key.width = grid::unit(1.4, "cm"))
+
+  # Q-Q plot with a single black identity reference line.
+  qq_data <- do.call(rbind, lapply(seq_along(models), function(i) {
+    q <- qqnorm(residuals[[i]], plot.it = FALSE)
+    data.frame(theoretical = q$x, residual = q$y, model = names(models)[i])
+  }))
+  qq_plot <- ggplot2::ggplot(qq_data,
+    ggplot2::aes(theoretical, residual)) +
+    ggplot2::geom_abline(intercept = 0, slope = 1, colour = "black",
+      linewidth = 0.8, linetype = "dashed") +
+    ggplot2::labs(title = "Normal Q-Q plot",
+      x = "Theoretical normal quantiles", y = "Standardized residuals") +
+    theme_poster + ggplot2::theme(legend.key.width = grid::unit(1.4, "cm"))
+
+  if (length(models) == 1) {
+    residual_plot <- residual_plot + ggplot2::geom_point(
+      shape = 1, colour = gold, size = 1.2, stroke = 0.6)
+    qq_plot <- qq_plot + ggplot2::geom_point(
+      shape = 1, colour = gold, size = 1.8, stroke = 0.75, alpha = 0.8)
+  } else {
+    colors <- rep(c(navy, gold, blue), length.out = length(models))
+    shapes <- rep(c(1, 2, 0), length.out = length(models))
+    names(colors) <- names(shapes) <- names(models)
+    model_points <- list(
+      ggplot2::geom_point(ggplot2::aes(colour = model, shape = model),
+        size = 2.1, stroke = 0.9, alpha = 0.85),
+      ggplot2::scale_colour_manual(values = colors),
+      ggplot2::scale_shape_manual(values = shapes))
+    residual_plot <- residual_plot + model_points
+    qq_plot <- qq_plot + model_points
+  }
+
+  # Cook's distance describes the final (preferred) model.
+  cooks <- cooks.distance(model)
+  cutoff <- model_cutoffs(model)["cooks"]
+  top <- head(order(cooks, decreasing = TRUE), 10)
+  cook_data <- data.frame(
+    observation = factor(paste("Observation", top),
+      levels = rev(paste("Observation", top))),
+    distance = unname(cooks[top]), flagged = cooks[top] > cutoff)
+  cook_plot <- ggplot2::ggplot(cook_data,
+    ggplot2::aes(distance, observation, fill = flagged)) +
+    ggplot2::geom_col(width = 0.65) +
+    ggplot2::geom_vline(xintercept = cutoff, colour = navy,
+      linetype = "dashed", linewidth = 1.2) +
+    ggplot2::scale_fill_manual(values = c("FALSE" = gold, "TRUE" = navy),
+      guide = "none") +
+    ggplot2::labs(title = "Cook's distance", x = "Cook's distance", y = NULL) +
+    theme_poster
+
+  # Summarize raw asset allocations when both source tables are provided.
+  pie_plot <- NULL
+  if (!is.null(etfs) && !is.null(mutualfunds)) {
+  asset_cols <- c("asset_cash", "asset_stocks", "asset_bonds",
+    "asset_others", "asset_preferred", "asset_convertible")
+  etf_cols <- c("asset_stocks", "asset_bonds")
+  e <- etfs[complete.cases(etfs[etf_cols]), etf_cols, drop = FALSE]
+  m <- mutualfunds[complete.cases(mutualfunds[asset_cols]),
+    asset_cols, drop = FALSE]
+  e_sum <- rowSums(e)
+  m_sum <- rowSums(m)
+  totals <- c(Stocks = sum(e$asset_stocks) + sum(m$asset_stocks),
+    Bonds = sum(e$asset_bonds) + sum(m$asset_bonds),
+    Cash = sum(m$asset_cash),
+    `Other / unreported` = sum(m$asset_others) + sum(1 - e_sum) +
+      sum(1 - m_sum),
+    Preferred = sum(m$asset_preferred),
+    Convertible = sum(m$asset_convertible))
+  allocation <- data.frame(asset = factor(names(totals), levels = names(totals)),
+    share = as.numeric(totals / sum(totals)))
+  pie_plot <- ggplot2::ggplot(allocation,
+    ggplot2::aes(x = 1, y = share, fill = asset)) +
+    ggplot2::geom_col(width = 1, colour = NA) +
+    ggplot2::coord_polar(theta = "y", start = pi / 2, direction = -1) +
+    ggplot2::scale_fill_manual(values = c(Stocks = gold, Bonds = navy,
+      Cash = blue, `Other / unreported` = "#B7BDC5",
+      Preferred = "#697A92", Convertible = "#D0B589")) +
+    ggplot2::labs(title = "Fund asset allocation", fill = NULL) +
+    ggplot2::theme_void(base_size = 18) + ggplot2::theme(
+      plot.title = ggplot2::element_text(size = 24, face = "bold",
+        hjust = 0.5, colour = "black"),
+      legend.position = "right", legend.text = ggplot2::element_text(
+        size = 16, colour = "black"))
+  }
+
+  plots <- list(cooks_distance = cook_plot,
+    residuals_vs_fitted = residual_plot, qq = qq_plot)
+  if (!is.null(pie_plot)) plots$asset_allocation <- pie_plot
+  if (!is.null(output_dir)) {
+    for (nm in names(plots)) save_poster_plot(plots[[nm]], nm)
+  }
+
+  plots$show <- function(which = setdiff(names(plots), "show")) {
+    for (name in which) print(plots[[name]])
+    invisible(NULL)
+  }
+  plots
+}
+
+# Add a format choice to the existing single-model plot methods.
+# Calls without format continue to use their original appearance.
+standard_model_plots <- model_plots
+model_plots <- function(model, ...) {
+  methods <- standard_model_plots(model, ...)
+  formatted <- lapply(names(methods), function(name) {
+    plot_fun <- methods[[name]]
+    function(..., format = c("standard", "poster", "present", "overlay"),
+             models = NULL, etfs = NULL, mutualfunds = NULL) {
+      format <- match.arg(format)
+      if (format == "standard") return(plot_fun(...))
+      if (format == "present") {
+        if (name != "show") {
+          stop("Use show(format = 'present') for the poster figures.")
+        }
+        return(poster_plots(model, etfs, mutualfunds)$show())
+      }
+      if (format == "poster") {
+        old <- par(c("cex.main", "cex.lab", "cex.axis", "font.main"))
+        on.exit(par(old))
+        par(cex.main = 1.6, cex.lab = 1.3, cex.axis = 1.3,
+            font.main = 2)
+        return(plot_fun(...))
+      }
+      if (is.null(models)) stop("Supply a named list of models for overlay.")
+      if (!name %in% c("residuals_vs_fitted", "qq",
+                       "residuals_vs_predictors", "show")) {
+        stop("Overlay is available for residuals_vs_fitted, qq, ",
+             "residuals_vs_predictors, and show.")
+      }
+      compare_model_plots(models)[[name]](...)
+    }
+  })
+  names(formatted) <- names(methods)
+  formatted
+}
+```
