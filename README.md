@@ -27,5 +27,3 @@ The notebook loads its helpers from [tools.Rmd](tools.Rmd) and reads the bundled
 ## Data and contributors
 
 The source is Stefano Leone’s [US Funds dataset from Yahoo Finance, via Kaggle](https://www.kaggle.com/datasets/stefanoleone992/mutual-funds-and-etfs), listed as CC0. The analysis uses the 2021 snapshot.
-
-Contributors — Alexandros, Nikolas, and Johnathon.
