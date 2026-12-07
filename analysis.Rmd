@@ -555,7 +555,7 @@ multi_plots$show()
 # )
 
 # Original model
-model_plots(original)$show(
+model_plots(model)$show(
   format = "present",
   etfs = read.csv("data/ETFs.csv"),
   mutualfunds = read.csv("data/MutualFunds.csv")
@@ -597,7 +597,7 @@ model_plots(boxcox_model)$show(
 )
 
 # Final model
-model_plots(final)$show(
+model_plots(final_model)$show(
   format = "present",
   etfs = read.csv("data/ETFs.csv"),
   mutualfunds = read.csv("data/MutualFunds.csv")
