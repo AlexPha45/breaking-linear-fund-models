@@ -277,7 +277,7 @@ logging `total net assets`, we are able to achieve more standardized holdings.
 
 ```{r, fig.width=12, fig.height=8}
 # Turn returns positive by adding 1
-gross_model <- update(model, I(1 + fund_return_ytd) ~ .)
+gross_model <- update(model, I(1 + fund_return_ytd) ~ ., y = TRUE)
 
 # Run the boxcox on the strictly positive model
 bc <- MASS::boxcox(gross_model, lambda = seq(-2, 4, by = 0.05))
