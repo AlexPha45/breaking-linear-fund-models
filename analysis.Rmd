@@ -1,6 +1,6 @@
 ---
 title: "Regression Diagnostics for Fund Returns"
-author: "Alexandros, Nikolas, Johnathon"
+author: "Alexandros"
 output: html_document
 editor_options: 
   markdown: 
