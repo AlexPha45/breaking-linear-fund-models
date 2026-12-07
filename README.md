@@ -1,4 +1,4 @@
-# Regression Diagnostics for Fund Returns
+# Can Multiple Linear Regression Tell Us Which Funds to Invest In?
 
 Ordinary least squares (OLS) captured some patterns in 2021 fund returns, but its conventional tests and confidence intervals provided a weak basis for comparing ETFs with mutual funds. Residual variance changed across fitted values, heavy tails persisted after transformations, and a single influential fund reversed the estimated difference in fee slopes.
 
